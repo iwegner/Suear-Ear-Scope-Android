@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Defense-in-depth: forbid plain-HTTP cleartext traffic for anything the
+  app might ever add via HttpURLConnection/OkHttp/WebView in the future.
+  This has no effect on the raw DatagramSocket/UDP protocol the app
+  currently uses to talk to the earpick, which is unrelated to this policy.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>
