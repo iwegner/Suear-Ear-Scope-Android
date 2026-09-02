@@ -25,7 +25,7 @@ GitHub Actions builds a signed release APK on every push and publishes it as a r
 To build locally, open the project in Android Studio, let Gradle sync, then use Build > Build APK(s). From the command line, with a JDK 17+ and Android SDK installed:
 
 ```
-gradle wrapper --gradle-version 8.7
+gradle wrapper --gradle-version 9.7.1
 ./gradlew assembleRelease
 ```
 
