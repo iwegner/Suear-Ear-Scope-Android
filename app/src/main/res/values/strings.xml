@@ -3,6 +3,8 @@
     <string name="status_connecting">Connecting…</string>
     <string name="status_lost">Connection lost. Make sure you\'re joined to the device\'s Wi-Fi, then tap Reconnect.</string>
     <string name="zoom">Zoom</string>
+    <string name="auto_rotate">Auto-rotate (experimental)</string>
+    <string name="invert_rotation">Reverse rotation direction</string>
     <string name="wifi_settings">Wi-Fi settings</string>
     <string name="reconnect">Reconnect</string>
     <string name="live_image_description">Live endoscope image</string>

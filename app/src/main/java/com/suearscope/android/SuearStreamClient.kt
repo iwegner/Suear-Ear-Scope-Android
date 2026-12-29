@@ -47,6 +47,8 @@ interface StreamListener {
 class SuearStreamClient(
     private val listener: StreamListener,
     private val zoom: () -> Float,
+    private val autoRotate: () -> Boolean,
+    private val invertRotation: () -> Boolean,
 ) : Thread("suear-udp") {
 
     companion object {
@@ -379,10 +381,20 @@ class SuearStreamClient(
                             var bmp: Bitmap? = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
                             if (bmp != null) {
                                 val z = zoom()
-                                // EXPERIMENTAL auto-rotate - see rollDegrees()
-                                // doc comment in SuearProtocol.kt. Uses the
-                                // roll reading from this frame's last chunk.
-                                val rollDeg = SuearProtocol.rollDegrees(header.roll).toFloat()
+                                // EXPERIMENTAL auto-rotate (user-toggleable) -
+                                // see rollDegrees() doc comment in
+                                // SuearProtocol.kt. Uses the roll reading from
+                                // this frame's last chunk. When disabled, the
+                                // frame is shown unrotated (zoom still applies).
+                                // The invert flag flips the rotation direction,
+                                // which the unvalidated sign calibration in
+                                // rollDegrees() may get wrong on some units.
+                                val rollDeg = if (autoRotate()) {
+                                    val deg = SuearProtocol.rollDegrees(header.roll).toFloat()
+                                    if (invertRotation()) -deg else deg
+                                } else {
+                                    0f
+                                }
                                 if (rollDeg != 0f || z != 1.0f) {
                                     val cx = bmp.width / 2f
                                     val cy = bmp.height / 2f

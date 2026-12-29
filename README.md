@@ -31,15 +31,40 @@ gradle wrapper --gradle-version 9.7.1
 
 The APK lands in `app/build/outputs/apk/release/app-release.apk`. A release build needs a signing key. See `app/build.gradle.kts`: it reads `RELEASE_KEYSTORE_PATH`, `RELEASE_KEYSTORE_PASSWORD`, `RELEASE_KEY_ALIAS`, and `RELEASE_KEY_PASSWORD` from the environment, and builds unsigned if they are not set.
 
+## Local Builds using Docker
+with docker installed, call
+```
+# Debug build (default)
+docker run --rm -v ${PWD}:/workspace suear-builder
+
+# Release build (unsigned, since no keystore env vars are set)
+docker run --rm -v ${PWD}:/workspace suear-builder gradle assembleRelease --no-daemon
+
+# Signed release, mirroring the CI workflow
+docker run --rm -v ${PWD}:/workspace `
+  -v ${PWD}\release.keystore:/keystore/release.keystore `
+  -e RELEASE_KEYSTORE_PATH=/keystore/release.keystore `
+  -e RELEASE_KEYSTORE_PASSWORD=... `
+  -e RELEASE_KEY_ALIAS=... `
+  -e RELEASE_KEY_PASSWORD=... `
+  suear-builder gradle assembleRelease --no-daemon
+```
+
+If you build often, add a cache volume:
+```
+docker run --rm -v ${PWD}:/workspace -v suear-gradle-cache:/root/.gradle suear-builder
+```
+
+
 ## Using it
 
 1. Power on the device and connect your phone to its WiFi, usually named something like `Suear-xxxx`.
 2. Open the app. It connects and starts streaming automatically.
 3. Adjust zoom from the bottom panel.
+4. Toggle auto-rotate in case device rotation data is not working
 
 ## Known limitations
 
-- No auto-rotate. The stream chunk header has an unconfirmed field that might encode device orientation, but its meaning was never fully pinned down, so nothing here guesses at it.
 - Only one phone or PC may be connected to the device at a time.
 - If your VPN has Always-on VPN plus Block connections without VPN enabled, local network access will not work, even with the VPN app's own "allow local network access" setting turned on. That is an Android OS level kill switch, enforced below the VPN app itself, and it can override an app's own attempt to exclude local traffic from the tunnel. Turn off the system level "Block connections without VPN" toggle under Settings, Network and internet, VPN, and the gear icon next to your VPN, to reach the device.
 
