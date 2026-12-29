@@ -5,6 +5,10 @@
     <string name="zoom">Zoom</string>
     <string name="auto_rotate">Auto-rotate (experimental)</string>
     <string name="invert_rotation">Reverse rotation direction</string>
+    <string name="rotation_offset">Rotation offset</string>
+    <string name="zoom_value">Zoom: %.1fx</string>
+    <string name="offset_value">Offset: %d°</string>
+    <string name="circle_view">Circular view</string>
     <string name="wifi_settings">Wi-Fi settings</string>
     <string name="reconnect">Reconnect</string>
     <string name="live_image_description">Live endoscope image</string>

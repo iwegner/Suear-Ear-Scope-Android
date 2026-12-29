@@ -2,7 +2,9 @@ package com.suearscope.android
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Matrix
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Path
 import android.os.Handler
 import android.os.Looper
 import java.io.ByteArrayOutputStream
@@ -15,6 +17,7 @@ import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 interface StreamListener {
     fun onFrame(bitmap: Bitmap)
@@ -49,6 +52,8 @@ class SuearStreamClient(
     private val zoom: () -> Float,
     private val autoRotate: () -> Boolean,
     private val invertRotation: () -> Boolean,
+    private val circleMode: () -> Boolean,
+    private val rotationOffset: () -> Float,
 ) : Thread("suear-udp") {
 
     companion object {
@@ -64,6 +69,20 @@ class SuearStreamClient(
         private const val OPEN_VIDEO_RETRY_MS = 500
         private const val QUEUE_POLL_MS = 25L
         private const val CONNECTION_LOST_AFTER_MS = 120_000L
+        // Bounded receive queue: at most a few frames' worth of
+        // datagrams. An unbounded queue let the backlog grow without
+        // limit whenever per-frame transforms slowed the frame loop
+        // (zoom on the user's tablet), and the stale backlog then
+        // drained so slowly the stream looked permanently frozen.
+        private const val QUEUE_CAPACITY = 200
+
+        // Rotation: bytes 6..9 of each chunk header are a packed 3-axis
+        // gravity sample (see SuearProtocol.StreamChunkHeader). Roll is
+        // atan2(y, z): a continuous angle in degrees, so no 
+        // counts-per-degree scale and no clamp are needed. Applied 
+        // relative to the first valid sample after
+        // the stream starts (the device's rest orientation varies with
+        // how it is held). No smoothing - raw angle 1:1
 
         /** Interface name prefixes Android commonly uses for Wi-Fi. Tried
          * in order; if none match, falls back to any non-loopback
@@ -74,6 +93,21 @@ class SuearStreamClient(
     @Volatile private var running = true
     private val mainHandler = Handler(Looper.getMainLooper())
     private val activeSockets = mutableListOf<DatagramSocket>()
+
+    // Rotation state - only touched from the stream thread inside run(),
+    // so no synchronization needed. Reset per client instance, i.e. the
+    // reference re-zeros on every reconnect.
+    /** Last valid gravity sample; not every chunk may carry one. */
+    private var gx = 0
+    private var gy = 0
+    private var gz = 0
+    private var haveGravity = false
+    /** Roll angle (deg) at stream start; the correction is applied
+     * relative to this, since the device's rest orientation varies. */
+    private var rollRef: Double? = null
+    /** Last valid roll angle; held while the probe is near-vertical,
+     * where roll is undefined. */
+    private var lastRoll: Double? = null
 
     /** Signals the loop to stop and closes sockets on its next check. */
     fun stopClient() {
@@ -183,7 +217,6 @@ class SuearStreamClient(
             post { listener.onStatus("Could not resolve device address: ${e.message}") }
             return
         }
-
         /** Creates a UDP socket bound to the phone's Wi-Fi local address,
          * on an ephemeral port unless [port] is given. Tracked so
          * stopClient() can force-close everything immediately. */
@@ -289,7 +322,12 @@ class SuearStreamClient(
         // A pump thread per port just reads raw datagrams as fast as
         // possible; all the actual protocol/frame logic stays on this
         // thread, reading from the shared queue.
-        val packetQueue = LinkedBlockingQueue<ReceivedPacket>()
+        val packetQueue = LinkedBlockingQueue<ReceivedPacket>(QUEUE_CAPACITY)
+        // Counts datagrams dropped because the queue was full; the frame
+        // loop uses it to abandon partially assembled frames instead of
+        // waiting forever for chunks that will never arrive.
+        val drops = AtomicInteger()
+        var lastDropCount = 0
         val pumpThreads = mutableListOf<Thread>()
         for (port in STREAM_RECV_PORTS) {
             val sock = try {
@@ -304,9 +342,14 @@ class SuearStreamClient(
                     try {
                         val packet = DatagramPacket(buf, buf.size)
                         sock.receive(packet)
-                        packetQueue.offer(
-                            ReceivedPacket(packet.data.copyOfRange(0, packet.length), packet.length, port)
-                        )
+                        // Bounded queue: if the frame loop is falling behind,
+                        // drop this datagram rather than letting the backlog
+                        // grow without bound.
+                        if (!packetQueue.offer(
+                                ReceivedPacket(packet.data.copyOfRange(0, packet.length), packet.length, port)
+                            )) {
+                            drops.incrementAndGet()
+                        }
                     } catch (_: Exception) {
                         // Socket closed (stopClient) or genuine error - exit either way.
                         break
@@ -327,12 +370,34 @@ class SuearStreamClient(
         var currentFrame: FrameAccumulator? = null
         var lastMsgAt = System.currentTimeMillis()
         var activePort: Int? = null
+        // Display-size stabiliser: the size of the first frame decoded.
+        // If the device changes its streaming resolution mid-session
+        // (the chunk header even carries per-frame res_width/res_height,
+        // which were previously ignored), every later frame is scaled
+        // back to this size, so the fitCenter ImageView keeps showing
+        // the image - and the circular view's circle - at one constant
+        // size instead of it shrinking and growing. src= in the status
+        // line still reports the size the device actually sent, so a
+        // fluctuating src= here is the fingerprint of this case.
+        var targetW = 0
+        var targetH = 0
 
         while (running) {
             val received = try {
                 packetQueue.poll(QUEUE_POLL_MS, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 null
+            }
+
+            // If datagrams were dropped while we were behind, the frame
+            // being assembled is missing chunks that will never arrive:
+            // abandon it and wait for the next frame start instead of
+            // stalling on it.
+            val dropCount = drops.get()
+            if (dropCount != lastDropCount) {
+                lastDropCount = dropCount
+                currentFrame = null
+                currentFrameNum = null
             }
 
             if (received == null) {
@@ -380,35 +445,154 @@ class SuearStreamClient(
                         try {
                             var bmp: Bitmap? = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
                             if (bmp != null) {
-                                val z = zoom()
-                                // EXPERIMENTAL auto-rotate (user-toggleable) -
-                                // see rollDegrees() doc comment in
-                                // SuearProtocol.kt. Uses the roll reading from
-                                // this frame's last chunk. When disabled, the
-                                // frame is shown unrotated (zoom still applies).
-                                // The invert flag flips the rotation direction,
-                                // which the unvalidated sign calibration in
-                                // rollDegrees() may get wrong on some units.
-                                val rollDeg = if (autoRotate()) {
-                                    val deg = SuearProtocol.rollDegrees(header.roll).toFloat()
-                                    if (invertRotation()) -deg else deg
-                                } else {
-                                    0f
+                                val srcW = bmp.width
+                                val srcH = bmp.height
+                                // Keep the displayed size stable even if
+                                // the device changes resolution
+                                // mid-session: normalise every frame to
+                                // the first frame's size (src= above and
+                                // in the status line still shows the size
+                                // the device actually sent).
+                                if (targetW == 0) {
+                                    targetW = srcW
+                                    targetH = srcH
+                                } else if (srcW != targetW || srcH != targetH) {
+                                    val norm = Bitmap.createScaledBitmap(bmp, targetW, targetH, true)
+                                    bmp.recycle()
+                                    bmp = norm
                                 }
-                                if (rollDeg != 0f || z != 1.0f) {
-                                    val cx = bmp.width / 2f
-                                    val cy = bmp.height / 2f
-                                    val matrix = Matrix().apply {
-                                        postRotate(rollDeg, cx, cy)
-                                        postScale(z, z, cx, cy)
+                                val z = zoom()
+                                // Auto-rotate (user-toggleable), RELATIVE
+                                // mode, RAW (no filtering): roll comes from
+                                // the packed gravity vector in the chunk
+                                // header via atan2(y, z) - a continuous
+                                // angle in degrees, so the old
+                                // counts-per-degree scale and clamp are
+                                // gone. Applied relative to the first
+                                // valid sample after stream start (the
+                                // device's rest orientation varies between
+                                // sessions), wrapped to the shortest
+                                // +-180° path. Near-vertical probe: roll
+                                // is undefined, hold the last valid angle.
+                                // A manual rotation offset can be added
+                                // on top (mount offsets / fine-tuning),
+                                // and circular view masks the image to a
+                                // stable circle. When auto-rotate is off,
+                                // zoom/offset/circle still apply.
+                                if (header.gravityValid) {
+                                    gx = header.gx
+                                    gy = header.gy
+                                    gz = header.gz
+                                    haveGravity = true
+                                }
+                                val rollVal: Double? =
+                                    if (haveGravity && !SuearProtocol.rollIsUndefined(gx, gy, gz)) {
+                                        val r = SuearProtocol.rollDegrees(gy, gz)
+                                        lastRoll = r
+                                        r
+                                    } else {
+                                        lastRoll // hold while undefined
                                     }
-                                    bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+                                val rollDeg: Float
+                                if (rollVal != null) {
+                                    val ref = rollRef ?: rollVal.also { rollRef = it }
+                                    // shortest-path wrap to (-180, 180]
+                                    val delta = (((rollVal - ref) + 540.0) % 360.0) - 180.0
+                                    // Compensating device roll needs the
+                                    // opposite image rotation; invert
+                                    // stays as a sign fallback.
+                                    val corr = if (invertRotation()) delta else -delta
+                                    rollDeg = if (autoRotate()) corr.toFloat() else 0f
+                                } else {
+                                    rollDeg = 0f
+                                }
+                                // Manual offset applies on top of the
+                                // auto-rotation correction, so the image
+                                // can be adjusted by hand even with
+                                // auto-rotate off.
+                                val totalDeg = rollDeg + rotationOffset()
+                                val circle = circleMode()
+                                if (totalDeg != 0f || z != 1.0f || circle) {
+                                    // Zoom first, and deliberately NOT as a
+                                    // matrix scale: on some OEM Android builds
+                                    // matrix scaling stalls the stream above
+                                    // ~2x or silently produces an unchanged
+                                    // image (the user's tablet showed both).
+                                    // Crop + scale is a plain, fast path.
+                                    var work = bmp
+                                    if (z != 1.0f) {
+                                        val zoomed = applyZoom(work, z)
+                                        work.recycle()
+                                        work = zoomed
+                                    }
+                                    // Circular view BEFORE rotation: the
+                                    // image is masked to the largest
+                                    // inscribed circle first, then rotated.
+                                    // A disc is rotation-invariant, so the
+                                    // visible region stays exactly the same
+                                    // at every angle. Masking after rotation
+                                    // instead clipped the image's corners
+                                    // against the circle at oblique angles -
+                                    // the image visibly shrank and turned
+                                    // square-black again on the tablet.
+                                    if (circle) {
+                                        val circled = circularize(work)
+                                        work.recycle()
+                                        work = circled
+                                    }
+                                    // Rotation: deliberately NOT a matrix -
+                                    // this device's OEM graphics stack
+                                    // misrenders the matrix path (the
+                                    // circle came out at varying sizes
+                                    // while the source stayed 480x480,
+                                    // next to earlier matrix-scale stalls
+                                    // and an ignored PorterDuff mode). A
+                                    // pure-CPU pixel remap - plain int
+                                    // array reads and float math, no Skia
+                                    // involved - always produces exactly
+                                    // the requested size, at every angle.
+                                    if (totalDeg != 0f) {
+                                        val rotated = rotateRemap(work, totalDeg)
+                                        work.recycle()
+                                        work = rotated
+                                    }
+                                    bmp = work
                                 }
                                 val finalBmp = bmp
                                 post {
                                     listener.onFrame(finalBmp)
-                                    listener.onStatus("Live · frame $frameNum")
+                                    listener.onStatus(
+                                        // Self-report: shows exactly what
+                                        // the client is applying per frame,
+                                        // so a control that "does nothing"
+                                        // can be traced to UI wiring vs.
+                                        // rendering. q/d = receive-queue
+                                        // depth / datagrams dropped (backlog
+                                        // diagnostics), src = decoded frame
+                                        // size as the device actually sent
+                                        // it, out = the final bitmap size
+                                        // handed to the view (after
+                                        // normalisation and all transforms;
+                                        // it must match src - if it ever
+                                        // doesn't, a transform misfired).
+                                        "Live · f%d · zoom=%.1fx · circle=%s · applied=%.1f° · roll=%s · g=(%d,%d,%d) · q%d/d%d · src=%dx%d · out=%dx%d".format(
+                                            frameNum, z,
+                                            if (circleMode()) "on" else "off",
+                                            totalDeg,
+                                            if (rollVal != null) "%.1f°".format(rollVal) else "n/a",
+                                            gx, gy, gz,
+                                            packetQueue.size, drops.get(), srcW, srcH,
+                                            finalBmp.width, finalBmp.height
+                                        )
+                                    )
                                 }
+                            } else {
+                                // decodeByteArray returned null: either the
+                                // JPEG was malformed or memory was too tight.
+                                // Say so instead of silently dropping the
+                                // frame - this is what a stalled stream
+                                // looks like from the inside.
+                                post { listener.onStatus("Frame decode failed (%d bytes)".format(jpeg.size)) }
                             }
                         } catch (e: Exception) {
                             post { listener.onStatus("Frame decode error: ${e.message}") }
@@ -422,6 +606,115 @@ class SuearStreamClient(
 
         stopClient()
         pumpThreads.forEach { it.join(200) }
+    }
+
+    /** Zoom without a matrix scale. z >= 1: crop the central region
+     * (1/z of each side) and scale it back up to the full size - a
+     * plain, fast magnification. z < 1: scale the whole image down and
+     * center it on a full-size black canvas, because the ImageView
+     * would otherwise rescale a smaller bitmap back up to fill the
+     * view (net zoom of 1). */
+    private fun applyZoom(src: Bitmap, z: Float): Bitmap {
+        if (z >= 1.0f) {
+            val cw = (src.width / z).toInt().coerceAtLeast(1)
+            val ch = (src.height / z).toInt().coerceAtLeast(1)
+            val left = (src.width - cw) / 2
+            val top = (src.height - ch) / 2
+            val region = Bitmap.createBitmap(src, left, top, cw, ch)
+            val out = Bitmap.createScaledBitmap(region, src.width, src.height, true)
+            region.recycle()
+            return out
+        }
+        val nw = (src.width * z).toInt().coerceAtLeast(1)
+        val nh = (src.height * z).toInt().coerceAtLeast(1)
+        val small = Bitmap.createScaledBitmap(src, nw, nh, true)
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawColor(Color.BLACK)
+        canvas.drawBitmap(small, (src.width - nw) / 2f, (src.height - nh) / 2f, null)
+        small.recycle()
+        return out
+    }
+
+    /** Crops to the largest square that fits and clips everything
+     * outside a circle of that square's side, so only the circular
+     * region is ever drawn. Uses clipPath rather than a PorterDuff
+     * xfermode: xfermode masking is silently ignored on some Android
+     * builds - which is why circular view previously showed the
+     * unchanged square image on the tablet - while clip paths are
+     * core Skia and work everywhere. */
+    private fun circularize(src: Bitmap): Bitmap {
+        val side = minOf(src.width, src.height)
+        val left = (src.width - side) / 2
+        val top = (src.height - side) / 2
+        val crop = Bitmap.createBitmap(src, left, top, side, side)
+        val out = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawColor(Color.BLACK)
+        val clip = Path().apply {
+            addCircle(side / 2f, side / 2f, side / 2f, Path.Direction.CW)
+        }
+        canvas.clipPath(clip)
+        canvas.drawBitmap(crop, 0f, 0f, null)
+        crop.recycle()
+        return out
+    }
+
+    // Reused across frames by rotateRemap: rotation runs on every
+    // frame, and allocating two full-size int arrays each time would
+    // churn the garbage collector on this low-end tablet for nothing.
+    // Only the stream thread touches these.
+    private var remapSrc: IntArray? = null
+    private var remapDst: IntArray? = null
+
+    /** Rotates without touching the graphics stack's matrix path: on
+     * this device's OEM build that path misrenders (the circular view
+     * came out at varying sizes while the source stayed 480x480, next
+     * to earlier matrix-scale stalls and an ignored PorterDuff mode).
+     * Pure-CPU remap instead - plain int array reads and float math,
+     * no Skia involvement - so the output is always exactly the size
+     * asked for, at every angle. Nearest-neighbour sampling keeps it
+     * fast enough for live video; areas mapping outside the source are
+     * black. Sampling direction matches Matrix.postRotate's convention
+     * (y-down, positive angle = clockwise on screen). */
+    private fun rotateRemap(src: Bitmap, deg: Float): Bitmap {
+        val w = src.width
+        val h = src.height
+        val need = w * h
+        var srcPixels = remapSrc
+        if (srcPixels == null || srcPixels.size != need) {
+            srcPixels = IntArray(need)
+            remapSrc = srcPixels
+        }
+        var outPixels = remapDst
+        if (outPixels == null || outPixels.size != need) {
+            outPixels = IntArray(need)
+            remapDst = outPixels
+        }
+        val rad = Math.toRadians(deg.toDouble())
+        val cos = Math.cos(rad).toFloat()
+        val sin = Math.sin(rad).toFloat()
+        val cx = (w - 1) / 2f
+        val cy = (h - 1) / 2f
+        src.getPixels(srcPixels, 0, w, 0, 0, w, h)
+        for (y in 0 until h) {
+            val dy = y - cy
+            val rowBase = y * w
+            for (x in 0 until w) {
+                val dx = x - cx
+                // Inverse rotation: where output (x, y) samples from.
+                val sx = cx + dx * cos + dy * sin
+                val sy = cy - dx * sin + dy * cos
+                outPixels[rowBase + x] = if (sx < 0f || sy < 0f || sx >= w || sy >= h) {
+                    0 // black
+                } else {
+                    srcPixels[sy.toInt() * w + sx.toInt()]
+                }
+            }
+        }
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(outPixels, 0, w, 0, 0, w, h)
+        return out
     }
 
     private fun post(action: () -> Unit) {

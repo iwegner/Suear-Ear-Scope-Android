@@ -58,15 +58,26 @@ docker run --rm -v ${PWD}:/workspace -v suear-gradle-cache:/root/.gradle suear-b
 
 ## Using it
 
-1. Power on the device and connect your phone to its WiFi, usually named something like `Suear-xxxx`.
-2. Open the app. It connects and starts streaming automatically.
-3. Adjust zoom from the bottom panel.
-4. Toggle auto-rotate in case device rotation data is not working
+Tested on an **Outact N6** ear scope (same hardware family as the LEIPUT X6) and a **Samsung SM-T580 tablet running LineageOS 24.0** as the client device.
 
-## Known limitations
+1. Power on the ear scope and connect your phone or tablet to its WiFi, usually named something like `Suear-xxxx`. The device's WiFi has no internet access, so leave mobile data or your home WiFi alone - the app binds its sockets to the device's network specifically.
+2. Open the app. It connects and starts streaming automatically. Streaming stops the moment the app leaves the foreground.
+3. Controls in the bottom panel:
+   - **Zoom** slider (0.5x to 2.5x). Note: zoom above 1x costs latency, because each frame is rescaled on the CPU before display. At 1.0x the view is as fast as the link allows.
+   - **Circular view** checkbox: crops the video to a circle, which some people find easier to orient than the raw rectangle.
+   - **Auto-rotate** checkbox: rotates the video using the device's built-in orientation sensor.
+   - **Reverse rotation direction** checkbox: flips the rotation direction. On the test unit, reversed was the direction that compensated correctly, so it is the default.
+   - **Rotation offset** slider (-180° to +180°, default +90°): manual fine-tuning of the rotation on top of auto-rotate, for units whose sensor mounting differs.
+4. The status line under the video is a live diagnostic: frame counter, applied zoom, circle on/off, applied rotation angle, sensor gravity reading, receive-queue depth and dropped-datagram count, and the source and output bitmap sizes. If the picture misbehaves, this line usually says why (e.g. `src`/`out` sizes disagreeing means a transform misfired, queue growth means the display can't keep up with the stream).
+5. **Wi-Fi settings** button opens the system WiFi panel; **Reconnect** restarts the stream (useful after switching networks or if the device rebooted).
 
-- Only one phone or PC may be connected to the device at a time.
-- If your VPN has Always-on VPN plus Block connections without VPN enabled, local network access will not work, even with the VPN app's own "allow local network access" setting turned on. That is an Android OS level kill switch, enforced below the VPN app itself, and it can override an app's own attempt to exclude local traffic from the tunnel. Turn off the system level "Block connections without VPN" toggle under Settings, Network and internet, VPN, and the gear icon next to your VPN, to reach the device.
+## Known Issues
+
+- Only one phone or PC may be connected to the device at a time. A second client will be refused or silently starved; if streaming won't start, close any other viewer (the vendor app, a browser-based viewer) first.
+- If your VPN has Always-on VPN plus "Block connections without VPN" enabled, local network access will not work, even with the VPN app's own "allow local network access" setting turned on. That is an Android OS level kill switch, enforced below the VPN app itself, and it can override an app's attempt to exclude local traffic from the tunnel. Turn off the system-level toggle under Settings → Network & internet → VPN → gear icon next to your VPN to reach the device.
+- **Zoom above 1x adds latency.** Rescaling every 480×480 frame in software is measurable on modest hardware; the tradeoff is sharpness vs. lag. 1.0x is the lowest-latency setting.
+- **Graphics-stack quirks on some Android builds.** On the test tablet (and likely other cheap or custom ROM devices), the platform's matrix-based image transforms misrender: matrix rotation produced bitmaps of varying sizes for a constant 480×480 source, and other accelerated paths (Porter-Duff masking, matrix scaling) silently produced wrong output or stalled. This app therefore avoids those paths entirely: the circular crop uses simple canvas clipping, and rotation is done by a pure-CPU pixel remap (integer-array reads plus float math, no Skia involvement), so output size is exact at every angle regardless of device. If you run into visual glitches, they are almost certainly this stack, not the video pipeline - the `src=`/`out=` fields in the status line will confirm the pipeline itself is sound.
+- **Frames are normalized to the first frame's size** (480×480 on the test device). If the device ever changes resolution mid-stream, later frames are rescaled to match rather than reshaping the layout.
 
 ## License
 
